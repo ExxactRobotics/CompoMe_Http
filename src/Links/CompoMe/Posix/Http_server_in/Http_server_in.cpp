@@ -3,7 +3,9 @@
 #include "CompoMe/Tools/Http/Call.hpp"
 #include "Interfaces/Interface.hpp"
 #include "Links/atomizes.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -17,6 +19,73 @@
 namespace CompoMe {
 
 namespace Posix {
+
+namespace {
+constexpr const char *HEADER_END = "\r\n\r\n";
+constexpr std::size_t HEADER_END_SIZE = 4; // size of HEADER_END, in bytes
+constexpr const char *CONTENT_LENGTH_KEY = "\r\ncontent-length:";
+constexpr int DECIMAL_BASE = 10;
+constexpr int HTTP_PAYLOAD_TOO_LARGE = 413;
+
+/**
+ * Return the size of the first complete HTTP request of p_pending, or 0 while
+ * the headers or the Content-Length bytes of body are not all received.
+ *
+ * TCP is a byte stream: one recv() may hold part of a request (e.g. headers
+ * only, the body comes in the next recv()) or several requests. An HTTP
+ * request is made of:
+ *
+ *   POST /Interfaces/CAN HTTP/1.1\r\n   <- request line
+ *   Host: 172.17.0.2:8888\r\n           <- headers, one per line
+ *   Content-Length: 8\r\n
+ *   \r\n                                <- empty line: end of the headers
+ *   status()                            <- body, Content-Length bytes
+ *
+ * So a request is complete once the empty line is received, followed by
+ * Content-Length bytes of body. Without Content-Length, the body is empty.
+ */
+std::size_t get_complete_request_size(const std::string &p_pending) {
+  // Step 1: wait for the empty line that ends the headers. Before it, the
+  // headers are incomplete, so Content-Length may not be received yet.
+  const std::size_t l_header_end = p_pending.find(HEADER_END);
+  if (l_header_end == std::string::npos) {
+    return 0;
+  }
+  // The body starts right after the "\r\n\r\n"
+  const std::size_t l_body_start = l_header_end + HEADER_END_SIZE;
+
+  // Step 2: read the body size from the Content-Length header.
+  // Header names are case-insensitive : "Content-Length" and
+  // "content-length" are both valid, so search in a lowercase copy.
+  std::string l_headers = p_pending.substr(0, l_header_end);
+  std::transform(l_headers.begin(), l_headers.end(), l_headers.begin(),
+                 [](unsigned char p_character) {
+                   return static_cast<char>(std::tolower(p_character));
+                 });
+
+  // The key starts with "\r\n" so that it only matches a header name at the
+  // start of a line, not the same text inside another header value
+  std::size_t l_body_size = 0;
+  const std::size_t l_key_pos = l_headers.find(CONTENT_LENGTH_KEY);
+  if (l_key_pos != std::string::npos) {
+    // Points just after "content-length:", e.g. on " 8\r\n..."; strtoul skips
+    // the leading spaces and stops at the first non-digit ("\r")
+    const char *l_value =
+        l_headers.c_str() + l_key_pos + std::string(CONTENT_LENGTH_KEY).size();
+    l_body_size = std::strtoul(l_value, nullptr, DECIMAL_BASE);
+  }
+
+  // Step 3: check that the whole body is received.
+  // Bytes of body received = p_pending.size() - l_body_start (never negative,
+  // l_body_start <= p_pending.size()). Comparing it to l_body_size avoids the
+  // overflow of "l_body_start + l_body_size" on a huge Content-Length.
+  if (p_pending.size() - l_body_start < l_body_size) {
+    return 0;
+  }
+  // Bytes after this size belong to the next request of the same client
+  return l_body_start + l_body_size;
+}
+} // namespace
 
 Http_server_in::Http_server_in()
     : CompoMe::Link(), main(), many(), listening_socket(-1), fds(nullptr),
@@ -74,6 +143,7 @@ void Http_server_in::step() {
     if (fds[i].revents & POLLHUP || fds[i].revents & POLLRDHUP) {
       // close socket
       C_INFO("socket closed()");
+      this->pending_requests.erase(this->fds[i].fd);
       close(this->fds[i].fd);
       this->fds[i].events = 0;
       this->fds[i].revents = 0;
@@ -102,20 +172,66 @@ void Http_server_in::step() {
         continue;
       }
 
-      buff[readden] = '\0';
-
-      auto result = CompoMe::Tools::Http::call(
-          this->get_main().get_interface(),
-          this->get_many().get_interfaces_list(), buff);
-
-      int r = send(fds[i].fd, result.second.c_str(), result.second.length(),
-                   MSG_NOSIGNAL);
-      if (r == -1) {
-        C_ERROR_TAG("http,server,recv", "respond sending failled",
-                    strerror(errno));
+      if (!this->handle_received(this->fds[i].fd, this->buff,
+                                 static_cast<std::size_t>(readden))) {
+        this->fds[i].revents += POLLHUP;
+        i--;
+        continue;
       }
     } else {
     }
+  }
+}
+
+bool Http_server_in::handle_received(int p_client_fd, const char *p_data,
+                                     std::size_t p_data_size) {
+  // Add the new bytes after the ones kept from the previous recv() calls
+  std::string &l_pending = this->pending_requests[p_client_fd];
+  l_pending.append(p_data, p_data_size);
+
+  // Process every complete request; an incomplete one stays in l_pending
+  // until the next recv() brings the rest of it
+  std::size_t l_request_size = get_complete_request_size(l_pending);
+  while (l_request_size != 0) {
+    std::string l_request = l_pending.substr(0, l_request_size);
+    l_pending.erase(0, l_request_size);
+    this->respond(p_client_fd, l_request);
+    l_request_size = get_complete_request_size(l_pending);
+  }
+
+  // The incomplete request left must stay bounded, so that a client sending
+  // a wrong Content-Length or no end of headers cannot fill the memory
+  if (l_pending.size() <= this->get_max_request_size()) {
+    return true;
+  }
+
+  C_ERROR_TAG("http,server,recv", "request too large: ", l_pending.size(),
+              " bytes, max: ", this->get_max_request_size());
+  atomizes::HTTPMessage l_response;
+  l_response.SetStatusCode(HTTP_PAYLOAD_TOO_LARGE)
+      .SetHeader("Content-Type", "text/plain")
+      .SetHeader("Access-Control-Allow-Origin", "*")
+      .SetMessageBody("Request too large");
+  const std::string l_answer = l_response.ToString();
+  if (send(p_client_fd, l_answer.c_str(), l_answer.length(), MSG_NOSIGNAL) ==
+      -1) {
+    C_ERROR_TAG("http,server,recv", "respond sending failled",
+                strerror(errno));
+  }
+  return false;
+}
+
+void Http_server_in::respond(int p_client_fd, std::string &p_request) {
+  // &p_request[0] is null-terminated, as c_str(), and not const as call() needs
+  auto result = CompoMe::Tools::Http::call(
+      this->get_main().get_interface(), this->get_many().get_interfaces_list(),
+      &p_request[0]);
+
+  int r = send(p_client_fd, result.second.c_str(), result.second.length(),
+               MSG_NOSIGNAL);
+  if (r == -1) {
+    C_ERROR_TAG("http,server,recv", "respond sending failled",
+                strerror(errno));
   }
 }
 
@@ -195,6 +311,7 @@ void Http_server_in::main_disconnect() {
     free(this->fds);
     this->fds = nullptr;
   }
+  this->pending_requests.clear();
 
   free(this->buff);
   this->buff = nullptr;

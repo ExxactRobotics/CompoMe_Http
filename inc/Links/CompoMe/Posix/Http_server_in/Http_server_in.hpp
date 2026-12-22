@@ -3,6 +3,8 @@
 #include "Data/CompoMe_Http.hpp"
 
 #include "Links/Link.hpp"
+#include <map>
+#include <string>
 struct pollfd;
 
 // TYPES
@@ -66,10 +68,37 @@ public:
   // ///////////////////////////////////////////////////////////////////
 
 private:
+  /**
+   * @brief      Handle the bytes just received from a client
+   *
+   * @details    TCP may split one HTTP request in several segments (e.g.
+   * headers then body). The bytes are stored until a whole request is received
+   * (headers and Content-Length bytes of body), then each complete request is
+   * processed and answered.
+   *
+   * @param      p_client_fd  socket of the client that sent the bytes
+   * @param      p_data       received bytes
+   * @param      p_data_size  number of received bytes
+   *
+   * @return     false if the client must be closed (request too large)
+   */
+  bool handle_received(int p_client_fd, const char *p_data,
+                       std::size_t p_data_size);
+
+  /**
+   * @brief      Process one complete HTTP request and send the answer
+   *
+   * @param      p_client_fd  socket of the client to answer
+   * @param      p_request    complete HTTP request (headers and body)
+   */
+  void respond(int p_client_fd, std::string &p_request);
+
   int listening_socket;
   struct pollfd *fds;
   ui32 i_fds;
   char *buff;
+  /// Bytes received but not processed yet, per client socket
+  std::map<int, std::string> pending_requests;
 
   // DATA ////////////////////////////////////////////////////////////////////
   CompoMe::String addr;
